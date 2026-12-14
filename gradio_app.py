@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -49,40 +50,90 @@ _agent:       Optional[FinancialGenerationAgent] = None
 _evaluator:   Optional[RAGEvaluator]             = None
 _initialized: bool                               = False
 
+# Start-up status, shown in the "Pipeline Status" box and polled by the page.
+# States: starting -> loading -> (building) -> ready, or failed.
+_init_lock: threading.Lock = threading.Lock()   # only one initialisation at a time
+_init_state: str = "starting"
+_init_message: str = ("Starting up: loading the search index. "
+                      "This page updates by itself, no need to click anything.")
+_WAITING_STATES = ("starting", "loading", "building")
+
+
+def _set_status(state: str, message: str) -> None:
+    global _init_state, _init_message
+    _init_state, _init_message = state, message
+
+
+def get_status() -> str:
+    """Current start-up status text (used by the status box on page load)."""
+    return _init_message
+
 
 # ── Pipeline Initialisation ───────────────────────────────────────────────────
+def _cold_build(engine: HybridRetrievalEngine):
+    """Build both indexes from the PDFs (slow: about 15 minutes on the free tier)."""
+    _set_status("building",
+                "Building the search index from the PDFs. This takes about 15 minutes "
+                "after a restart. This page updates by itself; you can come back soon.")
+    logger.info("[Gradio] Cold start: building indexes from PDFs...")
+    chunks = load_and_chunk_pdfs()
+    return engine.build_indexes(document_chunks=chunks)
+
+
 def initialize_pipeline() -> str:
     global _agent, _evaluator, _initialized
 
-    if _initialized:
-        return "Pipeline already initialized and ready."
+    # The lock stops the automatic start-up run and a click on the button from
+    # building the index twice at the same time.
+    with _init_lock:
+        if _initialized:
+            return "Pipeline already initialized and ready."
 
-    api_key: Optional[str] = os.getenv("GROQ_API_KEY")
-    if not api_key:
-        return ("GROQ_API_KEY not found. Add it as an environment variable "
-                "(Render) or in a .env file (local).")
+        api_key: Optional[str] = os.getenv("GROQ_API_KEY")
+        if not api_key:
+            msg = ("GROQ_API_KEY not found. Add it as an environment variable "
+                   "(Render / Hugging Face secret) or in a .env file (local).")
+            _set_status("failed", msg)
+            return msg
 
-    try:
-        setup_environment()
-        engine = HybridRetrievalEngine()
         try:
-            retriever = engine.build_indexes()
-            logger.info("[Gradio] Warm start: indexes loaded from disk.")
-        except ValueError:
-            logger.info("[Gradio] Cold start: building indexes from PDFs...")
-            chunks    = load_and_chunk_pdfs()
-            retriever = engine.build_indexes(document_chunks=chunks)
+            _set_status("loading", "Loading the search index...")
+            setup_environment()
+            engine = HybridRetrievalEngine()
+            try:
+                retriever = engine.build_indexes()
+                logger.info("[Gradio] Warm start: indexes loaded from disk.")
+            except ValueError:
+                retriever = _cold_build(engine)
+            except Exception as exc:
+                # An index that exists but cannot be read (for example a
+                # ChromaDB version mismatch or a failed integrity check). On the
+                # Hugging Face Space the disk is temporary, so rebuilding is safe.
+                # On a local machine we keep the old behaviour (report the error)
+                # so a good local index is never deleted by accident.
+                if not os.getenv("SPACE_ID"):
+                    raise
+                logger.warning("[Gradio] Shipped index could not be loaded (%s). "
+                               "Rebuilding from the PDFs.", exc)
+                engine._clear_partial_index()
+                retriever = _cold_build(engine)
 
-        _agent     = FinancialGenerationAgent(retriever=retriever, api_key=api_key)
-        _evaluator = RAGEvaluator(api_key=api_key)
-        _initialized = True
-        return "Pipeline initialized and ready. Ask your first question below."
+            _agent     = FinancialGenerationAgent(retriever=retriever, api_key=api_key)
+            _evaluator = RAGEvaluator(api_key=api_key)
+            _initialized = True
+            msg = "Pipeline initialized and ready. Ask your first question below."
+            _set_status("ready", msg)
+            return msg
 
-    except FileNotFoundError as exc:
-        return f"PDF files not found: {exc}. Place 10-K PDFs in data/raw_pdfs/."
-    except Exception as exc:
-        logger.error("[Gradio] Initialization error: %s", exc)
-        return f"Initialization failed: {exc}"
+        except FileNotFoundError as exc:
+            msg = f"PDF files not found: {exc}. Place 10-K PDFs in data/raw_pdfs/."
+            _set_status("failed", msg)
+            return msg
+        except Exception as exc:
+            logger.error("[Gradio] Initialization error: %s", exc)
+            msg = f"Initialization failed: {exc}"
+            _set_status("failed", msg)
+            return msg
 
 
 # ── Display Formatters ────────────────────────────────────────────────────────
@@ -166,7 +217,11 @@ def chat(user_message, history, use_decomposition, run_evaluation, memory):
         return history, "", "", "", memory
 
     if not _initialized:
-        warning = "Pipeline not initialized. Click 'Initialize Pipeline' at the top first."
+        if _init_state in _WAITING_STATES:
+            warning = (f"The pipeline is still starting up. {_init_message} "
+                       "Please send your question again in a moment.")
+        else:
+            warning = "Pipeline not initialized. Click 'Initialize Pipeline' at the top first."
         return history + [[user_message, warning]], "", "", "", memory
 
     retrieval_query = memory.reformulate_query(user_message)
@@ -229,7 +284,7 @@ scores the response with an independent **LLM-as-a-Judge** in real time.
 
     init_status = gr.Textbox(
         label="Pipeline Status",
-        value="Pipeline not yet initialized — click 'Initialize Pipeline' to begin.",
+        value=get_status(),
         interactive=False, lines=2,
     )
 
@@ -319,6 +374,14 @@ than the others), so comparisons across companies may span different periods.
     # ── Event Wiring ──────────────────────────────────────────────────────────
     init_btn.click(fn=initialize_pipeline, outputs=init_status)
 
+    # Show the real start-up status when a visitor opens the page, and keep it
+    # fresh while the pipeline is still loading. (If this Gradio build does not
+    # accept `every`, fall back to a single refresh on page load.)
+    try:
+        demo.load(fn=get_status, inputs=None, outputs=init_status, every=5)
+    except TypeError:
+        demo.load(fn=get_status, inputs=None, outputs=init_status)
+
     _inputs  = [msg_input, chatbot, use_decomp, run_eval, memory_state]
     _outputs = [chatbot, sources_display, scores_display, reasoning_display, memory_state]
 
@@ -329,6 +392,19 @@ than the others), so comparisons across companies may span different periods.
     clear_btn.click(fn=clear_conversation,
                     inputs=[memory_state],
                     outputs=[chatbot, sources_display, scores_display, reasoning_display, memory_state])
+
+
+def _start_background_init() -> None:
+    """Initialise the pipeline at start-up so visitors never have to click.
+
+    Set the environment variable AUTO_INIT=0 to turn this off."""
+    if os.getenv("AUTO_INIT", "1") == "0":
+        return
+    threading.Thread(target=initialize_pipeline, name="pipeline-init",
+                     daemon=True).start()
+
+
+_start_background_init()
 
 
 if __name__ == "__main__":

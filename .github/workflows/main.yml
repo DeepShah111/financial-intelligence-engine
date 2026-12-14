@@ -3,6 +3,7 @@ name: Sync to Hugging Face Hub
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   sync-to-hub:
@@ -28,6 +29,25 @@ jobs:
           api = HfApi()
           repo_id = "deep123shah456/financial-intelligence-engine"
           token = os.environ["HF_TOKEN"]
+
+          # Ship the prebuilt search index (ChromaDB + BM25) in ONE commit, so the
+          # Space never starts with a half-uploaded index. Files over 10 MB go
+          # through LFS automatically. With the index on the Space, a restart
+          # loads it in seconds instead of rebuilding it for about 15 minutes.
+          # This runs first so the code upload below is the last commit.
+          if os.path.isdir("artifacts/vector_db"):
+              try:
+                  api.upload_folder(
+                      folder_path="artifacts/vector_db",
+                      path_in_repo="artifacts/vector_db",
+                      repo_id=repo_id,
+                      repo_type="space",
+                      token=token,
+                      commit_message="Update prebuilt search index",
+                  )
+                  print("✅ artifacts/vector_db (search index)")
+              except Exception as e:
+                  print(f"❌ artifacts/vector_db: {e}")
 
           # Only upload code files — PDFs live permanently on the Space
           # and are NEVER touched by this workflow
@@ -69,6 +89,4 @@ jobs:
                   print(f"✅ {filepath}")
               except Exception as e:
                   print(f"❌ {filepath}: {e}")
-
-          print("Sync complete.")
           EOF
