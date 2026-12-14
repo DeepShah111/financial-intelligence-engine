@@ -111,6 +111,56 @@ def _shipped_index_problem() -> Optional[str]:
     return None
 
 
+def _lfs_pointer_files() -> list[str]:
+    """Index files that are Git-LFS pointer stubs instead of the real data,
+    as paths relative to the project folder (forward slashes).
+
+    Why this happens: on a Hugging Face Space, big files (and *.bin, *.pkl,
+    *.pickle) are stored with Git-LFS / Xet, and inside the running container
+    they can appear as tiny pointer text files until they are downloaded."""
+    found: list[str] = []
+    root = os.path.abspath(VECTOR_DB_DIR)
+    if not os.path.isdir(root):
+        return found
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            path = os.path.join(dirpath, name)
+            try:
+                with open(path, "rb") as fh:
+                    head = fh.read(64)
+            except OSError:
+                continue
+            if head.startswith(_LFS_POINTER_START):
+                found.append(os.path.relpath(path, str(_ROOT)).replace(os.sep, "/"))
+    return found
+
+
+def _fetch_real_files(rel_paths: list[str]) -> bool:
+    """Download the real copies of pointer files from this Space's own repo.
+
+    Returns True when every file was fetched. Takes a few seconds, far faster
+    than rebuilding the index from the PDFs."""
+    space_id = os.getenv("SPACE_ID")
+    if not space_id:
+        return False
+    try:
+        from huggingface_hub import hf_hub_download
+    except Exception as exc:
+        logger.warning("[Gradio] huggingface_hub not available (%s).", exc)
+        return False
+    for rel in rel_paths:
+        try:
+            hf_hub_download(repo_id=space_id, repo_type="space", filename=rel,
+                            local_dir=str(_ROOT), force_download=True)
+        except Exception as exc:
+            logger.warning("[Gradio] Could not download %s from the Space repo: %s",
+                           rel, exc)
+            return False
+    logger.info("[Gradio] Downloaded %d real index file(s) from the Space repo.",
+                len(rel_paths))
+    return True
+
+
 def _forget_chroma_clients() -> None:
     """Make ChromaDB forget any client it cached for the index folder, so a
     rebuild starts from a clean slate (a failed open can poison that cache)."""
@@ -126,7 +176,7 @@ def _forget_chroma_clients() -> None:
 def _cold_build(engine: HybridRetrievalEngine):
     """Build both indexes from the PDFs (slow: about 15 minutes on the free tier)."""
     _set_status("building",
-                "Building the search index from the PDFs. This takes about 15 minutes "
+                "Building the search index from the PDFs. This takes roughly 7-15 minutes "
                 "after a restart. This page updates by itself; you can come back soon.")
     logger.info("[Gradio] Cold start: building indexes from PDFs...")
     chunks = load_and_chunk_pdfs()
@@ -154,6 +204,12 @@ def initialize_pipeline() -> str:
             setup_environment()
             engine = HybridRetrievalEngine()
             if os.getenv("SPACE_ID"):
+                pointers = _lfs_pointer_files()
+                if pointers:
+                    _set_status("loading", "Downloading the saved search index...")
+                    logger.info("[Gradio] %d index file(s) are Git-LFS pointers; "
+                                "downloading the real files.", len(pointers))
+                    _fetch_real_files(pointers)
                 problem = _shipped_index_problem()
                 if problem:
                     logger.warning("[Gradio] Shipped index is unusable: %s. "
