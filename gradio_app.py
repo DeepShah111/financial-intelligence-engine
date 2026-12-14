@@ -6,6 +6,7 @@ Built for Gradio 4.44.1. Deploys on Render (Jina embeddings, Groq LLM).
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
 import threading
 from pathlib import Path
@@ -20,7 +21,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from src.config import setup_environment, get_logger
+from src.config import setup_environment, get_logger, VECTOR_DB_DIR
 from src.data_ingestion import load_and_chunk_pdfs
 from src.retrieval_engine import HybridRetrievalEngine
 from src.generation_agent import FinancialGenerationAgent
@@ -70,6 +71,58 @@ def get_status() -> str:
 
 
 # ── Pipeline Initialisation ───────────────────────────────────────────────────
+_LFS_POINTER_START = b"version https://git-lfs.github.com/spec"
+
+
+def _shipped_index_problem() -> Optional[str]:
+    """Look at the saved index files BEFORE ChromaDB opens them.
+
+    Returns None when there is nothing to complain about, or a short reason
+    when a file is clearly unusable (for example a Git-LFS pointer text file
+    instead of the real data, or a file that is not a SQLite database).
+    Opening a broken file with ChromaDB leaves a half-built client in memory,
+    so we check first with plain Python and rebuild cleanly if needed."""
+    root = VECTOR_DB_DIR
+    if not os.path.isdir(root):
+        return None
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            path = os.path.join(dirpath, name)
+            try:
+                size = os.path.getsize(path)
+                with open(path, "rb") as fh:
+                    head = fh.read(64)
+            except OSError as exc:
+                return f"cannot read {name}: {exc}"
+            if head.startswith(_LFS_POINTER_START):
+                return f"{name} is a Git-LFS pointer, not the real file (size {size} bytes)"
+            if name == "chroma.sqlite3":
+                if not head.startswith(b"SQLite format 3\x00"):
+                    return (f"chroma.sqlite3 is not a SQLite database "
+                            f"(size {size} bytes, starts with {head[:24]!r})")
+                try:
+                    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+                    try:
+                        con.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                    finally:
+                        con.close()
+                except sqlite3.Error as exc:
+                    return f"chroma.sqlite3 cannot be read as SQLite ({exc})"
+    return None
+
+
+def _forget_chroma_clients() -> None:
+    """Make ChromaDB forget any client it cached for the index folder, so a
+    rebuild starts from a clean slate (a failed open can poison that cache)."""
+    for modpath in ("chromadb.api.shared_system_client", "chromadb.api.client"):
+        try:
+            module = __import__(modpath, fromlist=["SharedSystemClient"])
+            module.SharedSystemClient.clear_system_cache()
+            return
+        except Exception:
+            continue
+
+
 def _cold_build(engine: HybridRetrievalEngine):
     """Build both indexes from the PDFs (slow: about 15 minutes on the free tier)."""
     _set_status("building",
@@ -100,6 +153,13 @@ def initialize_pipeline() -> str:
             _set_status("loading", "Loading the search index...")
             setup_environment()
             engine = HybridRetrievalEngine()
+            if os.getenv("SPACE_ID"):
+                problem = _shipped_index_problem()
+                if problem:
+                    logger.warning("[Gradio] Shipped index is unusable: %s. "
+                                   "Rebuilding from the PDFs.", problem)
+                    engine._clear_partial_index()
+                    _forget_chroma_clients()
             try:
                 retriever = engine.build_indexes()
                 logger.info("[Gradio] Warm start: indexes loaded from disk.")
@@ -115,6 +175,7 @@ def initialize_pipeline() -> str:
                     raise
                 logger.warning("[Gradio] Shipped index could not be loaded (%s). "
                                "Rebuilding from the PDFs.", exc)
+                _forget_chroma_clients()
                 engine._clear_partial_index()
                 retriever = _cold_build(engine)
 
