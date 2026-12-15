@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
+import html as _html
 import threading
 from pathlib import Path
 from typing import Optional
@@ -338,7 +339,7 @@ def chat(user_message, history, use_decomposition, run_evaluation, memory):
             warning = (f"The pipeline is still starting up. {_init_message} "
                        "Please send your question again in a moment.")
         else:
-            warning = "Pipeline not initialized. Click 'Initialize Pipeline' at the top first."
+            warning = ("The pipeline could not start. Please reload the page to try again.")
         return history + [[user_message, warning]], "", "", "", memory
 
     retrieval_query = memory.reformulate_query(user_message)
@@ -375,43 +376,149 @@ def clear_conversation(memory):
     return [], "", "", "", memory
 
 
+# ── Status display (the pill in the page header) ──────────────────────────────
+def _status_html() -> str:
+    """Small HTML badge + one line of detail, built from the live start-up state."""
+    if _init_state == "ready":
+        css, label = "ready", "Ready"
+    elif _init_state == "failed":
+        css, label = "failed", "Needs attention"
+    elif _init_state == "building":
+        css, label = "loading", "Building index"
+    else:
+        css, label = "loading", "Starting up"
+    detail = _html.escape(_init_message)
+    return (f'<div class="status-wrap"><span class="status-pill {css}">'
+            f'<span class="dot"></span>{label}</span>'
+            f'<div class="status-detail">{detail}</div></div>')
+
+
+def get_status_html() -> str:
+    return _status_html()
+
+
+def page_open() -> str:
+    """Runs when a visitor opens the page. If start-up failed earlier (for
+    example a network hiccup), try once more, so no button is needed."""
+    if _init_state == "failed" and not _initialized and not _init_lock.locked():
+        _set_status("loading", "Retrying start-up...")
+        threading.Thread(target=initialize_pipeline, name="pipeline-retry",
+                         daemon=True).start()
+    return _status_html()
+
+
 # ── Gradio UI ─────────────────────────────────────────────────────────────────
 _CUSTOM_CSS = """
+:root { color-scheme: light; }
+.gradio-container { max-width: 1240px !important; margin: 0 auto !important; }
+
+/* Header band */
+.hero { background: linear-gradient(135deg, #eef2ff 0%, #e6f3ff 55%, #f0fbff 100%);
+        border: 1px solid #dbe4f5; border-radius: 20px; padding: 14px 22px;
+        align-items: center !important; box-shadow: 0 6px 24px rgba(79,70,229,.06); }
+.hero-text .eyebrow { font-size: .72rem; letter-spacing: .14em; font-weight: 700;
+                      color: #4f46e5; margin-bottom: 4px; }
+.hero-text h1 { font-size: 1.85rem; line-height: 1.15; margin: 0 0 6px 0; color: #111827; }
+.hero-text p { margin: 0 0 10px 0; color: #4b5563; font-size: .93rem; line-height: 1.5; }
+.hero-text .chips span { display: inline-block; margin: 0 6px 6px 0; padding: 3px 11px;
+                         font-size: .74rem; font-weight: 600; color: #3730a3;
+                         background: #ffffffcc; border: 1px solid #c7d2fe; border-radius: 999px; }
+
+/* Live status pill */
+.status-box { background: transparent !important; border: none !important; box-shadow: none !important; }
+.status-wrap { text-align: right; }
+.status-pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px;
+               border-radius: 999px; font-weight: 700; font-size: .85rem; }
+.status-pill .dot { width: 9px; height: 9px; border-radius: 50%; background: currentColor; }
+.status-pill.ready   { background: #e7f8ee; color: #12794a; }
+.status-pill.loading { background: #fff3d6; color: #8a5a00; }
+.status-pill.loading .dot { animation: pulse 1.2s ease-in-out infinite; }
+.status-pill.failed  { background: #fde8e8; color: #a12626; }
+.status-detail { margin-top: 8px; font-size: .78rem; color: #6b7280; line-height: 1.4; }
+@keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.8); } }
+
+/* Cards */
+.card { background: #ffffff !important; border: 1px solid #e3e8f0 !important;
+        border-radius: 18px !important; padding: 14px !important;
+        box-shadow: 0 1px 2px rgba(16,24,40,.04), 0 8px 24px rgba(16,24,40,.05) !important; }
+
+/* Panels and buttons */
 .source-panel .prose { font-size: 0.84em; line-height: 1.55; }
 .score-panel  .prose { font-size: 0.88em; }
-.app-footer { font-size: 0.78em; color: #888; text-align: center; margin-top: 1rem; }
-.example-btn { font-size: 0.80em !important; padding: 4px 8px !important; }
+.example-btn { font-size: 0.80em !important; padding: 4px 8px !important;
+               border-radius: 999px !important; background: #f5f7ff !important;
+               border: 1px solid #d8def5 !important; color: #3730a3 !important; }
+.example-btn:hover { background: #eaeeff !important; }
+.app-footer { font-size: 0.78em; color: #6b7280; text-align: center; margin-top: 1rem; line-height: 1.6; }
 """
 
-with gr.Blocks(title="Financial Intelligence Engine", css=_CUSTOM_CSS) as demo:
+# Keep the page in light mode even when the browser or Hugging Face asks for dark.
+_FORCE_LIGHT_JS = """
+() => {
+  const light = () => {
+    document.body.classList.remove('dark');
+    document.documentElement.classList.remove('dark');
+  };
+  light();
+  new MutationObserver(light).observe(document.body,
+      { attributes: true, attributeFilter: ['class'] });
+}
+"""
 
-    gr.Markdown("""
-# Financial Intelligence Engine
-### Enterprise Agentic RAG — SEC 10-K Analysis · Google · Meta · Microsoft
+_HERO_HTML = """
+<div class="hero-text">
+  <div class="eyebrow">AGENTIC RAG &middot; SEC 10-K ANALYSIS</div>
+  <h1>Financial Intelligence Engine</h1>
+  <p>Ask any question about the Google, Meta and Microsoft 10-K filings. The engine
+  retrieves context via <b>Hybrid Dense + BM25</b> retrieval fused with <b>Custom RRF</b>,
+  generates a cited answer through a <b>Chain-of-Thought &rarr; Compliance Auditor</b>
+  pipeline, and optionally scores the response with an independent
+  <b>LLM-as-a-Judge</b> in real time.</p>
+  <div class="chips"><span>Hybrid retrieval</span><span>Compliance auditor</span>
+  <span>Independent judge</span><span>Cited sources</span></div>
+</div>
+"""
 
-Ask any question about the three 10-K filings. The engine retrieves context via
-**Hybrid Dense + BM25** retrieval fused with **Custom RRF**, generates a cited
-answer through a **Chain-of-Thought → Compliance Auditor** pipeline, and optionally
-scores the response with an independent **LLM-as-a-Judge** in real time.
-    """)
 
-    with gr.Row():
-        init_btn  = gr.Button("Initialize Pipeline", variant="primary",   scale=2)
-        clear_btn = gr.Button("Clear Conversation",  variant="secondary", scale=1)
+def _build_theme():
+    """Soft light theme. Styling only: if any option is unavailable in this
+    Gradio build we fall back to a simpler theme instead of failing."""
+    try:
+        theme = gr.themes.Soft(
+            primary_hue="indigo", secondary_hue="blue", neutral_hue="slate",
+            radius_size=gr.themes.sizes.radius_lg,
+            font=[gr.themes.GoogleFont("Inter"), "ui-sans-serif", "system-ui", "sans-serif"],
+        )
+    except Exception as exc:
+        logger.warning("[Gradio] Custom theme unavailable (%s); using the default.", exc)
+        return None
+    try:
+        theme = theme.set(
+            body_background_fill="#f4f6fb", body_background_fill_dark="#f4f6fb",
+            block_background_fill="#ffffff", block_background_fill_dark="#ffffff",
+            block_border_color="#e3e8f0", block_border_color_dark="#e3e8f0",
+            body_text_color="#1f2937", body_text_color_dark="#1f2937",
+        )
+    except Exception as exc:
+        logger.warning("[Gradio] Theme colour overrides skipped (%s).", exc)
+    return theme
 
-    init_status = gr.Textbox(
-        label="Pipeline Status",
-        value=get_status(),
-        interactive=False, lines=2,
-    )
 
-    gr.Markdown("---")
+with gr.Blocks(title="Financial Intelligence Engine", css=_CUSTOM_CSS,
+               theme=_build_theme(), js=_FORCE_LIGHT_JS) as demo:
+
+    # Header: title and description on the left, live status on the right.
+    with gr.Row(elem_classes=["hero"]):
+        with gr.Column(scale=5, min_width=320):
+            gr.HTML(_HERO_HTML)
+        with gr.Column(scale=2, min_width=240):
+            status_html = gr.HTML(value=_status_html(), elem_classes=["status-box"])
 
     # Per-visitor conversation memory (None until the visitor's first message).
     memory_state = gr.State(None)
 
     with gr.Row(equal_height=False):
-        with gr.Column(scale=3, min_width=400):
+        with gr.Column(scale=3, min_width=400, elem_classes=["card"]):
             chatbot = gr.Chatbot(label="Conversation", height=480)
 
             with gr.Row():
@@ -444,7 +551,9 @@ scores the response with an independent **LLM-as-a-Judge** in real time.
                         fn=lambda x=q: x, outputs=msg_input,
                     )
 
-        with gr.Column(scale=2, min_width=320):
+            clear_btn = gr.Button("Clear Conversation", variant="secondary", size="sm")
+
+        with gr.Column(scale=2, min_width=320, elem_classes=["card"]):
             with gr.Tabs():
                 with gr.Tab("Retrieved Sources"):
                     sources_display = gr.Markdown(
@@ -489,15 +598,14 @@ than the others), so comparisons across companies may span different periods.
     """)
 
     # ── Event Wiring ──────────────────────────────────────────────────────────
-    init_btn.click(fn=initialize_pipeline, outputs=init_status)
-
-    # Show the real start-up status when a visitor opens the page, and keep it
-    # fresh while the pipeline is still loading. (If this Gradio build does not
-    # accept `every`, fall back to a single refresh on page load.)
+    # Show the live start-up status when a visitor opens the page (retrying once
+    # if start-up failed earlier), and keep it fresh while the pipeline loads.
+    # (If this Gradio build does not accept `every`, the page-load refresh remains.)
+    demo.load(fn=page_open, inputs=None, outputs=status_html)
     try:
-        demo.load(fn=get_status, inputs=None, outputs=init_status, every=5)
+        demo.load(fn=get_status_html, inputs=None, outputs=status_html, every=5)
     except TypeError:
-        demo.load(fn=get_status, inputs=None, outputs=init_status)
+        pass
 
     _inputs  = [msg_input, chatbot, use_decomp, run_eval, memory_state]
     _outputs = [chatbot, sources_display, scores_display, reasoning_display, memory_state]
