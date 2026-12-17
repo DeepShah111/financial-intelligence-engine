@@ -167,6 +167,7 @@ Context:
             ("system", """You are an SEC Compliance Auditor. Review the <final_answer> section of the Draft Answer against the Source Context.
 If the draft contains ANY numbers, metrics, or claims not explicitly present in the context, rewrite it to remove them.
 Ensure every claim has a citation.
+Keep these, because they ARE supported: a figure written in different units or rounded (for example 44,477 million written as $44.5 billion); a sum, difference or percentage computed from figures that are in the context; and a statement that the filings do not provide some information.
 
 Original User Question:
 {question}
@@ -176,7 +177,14 @@ Source Context:
 
 Draft Answer:
 {draft}"""),
-            ("human", "Audit this draft. Output ONLY the finalized, hallucination-free <final_answer> text. Do not include the <thought_process>. If the draft is already fully supported by the context, output it unchanged. Never reply with an empty message."),
+            ("human", """Audit the draft. Reply in exactly this format and nothing else:
+
+AUDIT: PASS   (every number and claim in the <final_answer> is explicitly supported by the Source Context)
+   or
+AUDIT: FAIL   (at least one number or claim is not supported by the Source Context)
+REMOVED: a short list of the unsupported claims you removed, or the word none
+FINAL ANSWER:
+the complete finalized answer text, with unsupported claims removed and a citation after every claim. Do not include the <thought_process>. If nothing needed removing, repeat the draft's final answer unchanged."""),
         ])
 
     # ── Internal: Empty-Response Guard ───────────────────────────────────────
@@ -232,6 +240,35 @@ Draft Answer:
             r"<thought_process>.*?</thought_process>", "", draft, flags=re.DOTALL
         ).strip()
 
+    @staticmethod
+    def _parse_audit(raw: str) -> str:
+        """
+        Pull the finalized answer out of the auditor's fixed-format reply
+        (AUDIT: PASS/FAIL, REMOVED: ..., FINAL ANSWER: ...).
+
+        Returns "" when there is no usable answer, so the caller falls back to
+        the generator's own final answer. Also logs the auditor's verdict.
+        """
+        if not raw or not raw.strip():
+            return ""
+        verdict = re.search(r"AUDIT:\s*(PASS|FAIL)", raw, re.IGNORECASE)
+        removed = re.search(r"REMOVED:\s*(.*?)(?:\n\s*FINAL ANSWER:|\Z)", raw,
+                            re.IGNORECASE | re.DOTALL)
+        if verdict:
+            logger.info("Audit verdict: %s. Removed: %s", verdict.group(1).upper(),
+                        (removed.group(1).strip()[:200] if removed else "n/a"))
+        parts = re.split(r"FINAL ANSWER:", raw, maxsplit=1, flags=re.IGNORECASE)
+        if len(parts) == 2:
+            answer = parts[1].strip()
+        elif re.match(r"\s*(AUDIT|REMOVED)\s*:", raw, re.IGNORECASE):
+            return ""          # the model ignored the format and gave no answer
+        else:
+            answer = raw.strip()
+        tagged = re.search(r"<final_answer>(.*?)</final_answer>", answer, re.DOTALL)
+        if tagged:
+            answer = tagged.group(1).strip()
+        return answer
+
     def _resolve_audit(self, audited: str, draft: str) -> str:
         """
         Return the audited answer, or the draft's final answer if the auditor
@@ -248,7 +285,7 @@ Draft Answer:
         if not fallback:
             raise ValueError("The auditor and the draft both returned no text.")
         logger.warning(
-            "Auditor returned no text (it found nothing to change). "
+            "Auditor returned no usable text. "
             "Using the generator's final answer instead."
         )
         return fallback
@@ -303,12 +340,12 @@ Draft Answer:
             Final hallucination-free <final_answer> text.
         """
         chain = self.critic_prompt | self.llm
-        text = chain.invoke({
+        raw = chain.invoke({
             "context":  context,
             "draft":    draft,
             "question": question,
         }).content
-        return text   # may be empty; generate_answer falls back to the draft
+        return self._parse_audit(raw)   # may be empty; callers fall back to the draft
 
     # ── Public: Full Answer Generation ───────────────────────────────────────
     def generate_answer(self, query: str) -> tuple[str, list[Document]]:
