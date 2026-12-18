@@ -31,7 +31,7 @@ pinned: false
 </p>
 
 > An Agentic RAG system for SEC 10-K financial analysis.  
-> It reduces unsupported claims through a Dual-LLM guardrail (generator + compliance auditor), custom Rank Fusion, query-aware retrieval routing, an independent judge model, and a fixed regression test set run against the real pipeline.
+> It reduces unsupported claims through a Dual-LLM guardrail (generator + compliance auditor, which removed planted false claims in 6 of 6 tests — see [5.5](#55-compliance-auditor-test)), custom Rank Fusion, query-aware retrieval routing, an independent judge model, and a fixed regression test set run against the real pipeline.
 
 ---
 
@@ -50,7 +50,7 @@ The live application allows you to:
 - Toggle real-time Faithfulness + Relevance scoring via an independent Qwen3-family judge model (a different model family from the generator)
 - Ask follow-up questions — the conversation memory module automatically contextualises prior turns (each visitor has their own memory)
 
-> **First load note:** On the free Hugging Face tier the Space restarts after inactivity. After a restart, click **Initialize Pipeline** and wait — the search index is rebuilt from the PDFs, which takes about 15 minutes. Once it says *"Pipeline initialized and ready"*, questions are answered in seconds.
+> **Start-up note:** There is no button to press. The Space starts the pipeline by itself when it boots, and a status badge at the top shows *Starting → Loading → Ready*. The prebuilt search index is stored in the Space and downloaded at start-up, so a restart takes a few seconds. Only if those files are ever missing does the app rebuild the index from the PDFs (about 7 minutes), and the badge shows that progress. A small scheduled workflow also pings the Space every 30 minutes to make sleeping less likely.
 
 > **Data note:** Microsoft's filing covers the fiscal year ended **June 30, 2024**, one year earlier than the Google and Meta filings. Cross-company answers can therefore span different periods. The app footer says this too.
 
@@ -58,14 +58,14 @@ The live application allows you to:
 
 ## 📸 Demo Screenshots
 
-> The screenshots below were captured on earlier versions of the app. The interface is the same; the retrieval details in the captions (for example chunk counts) have since been improved — see [Section 4](#4-technical-decisions--rationale) and [Section 12](#12-engineering-change-log).
+> The screenshots below show the current light interface of the live Space. Where a caption mentions numbers, they come from the capture shown; exact chunk counts and scores vary a little by question and by run. Retrieval details are explained in [Section 4](#4-technical-decisions--rationale) and the fixes in [Section 12](#12-engineering-change-log).
 
-#### Pipeline Initialized — Live on HuggingFace Spaces
+#### Ready on Start-up — Live on HuggingFace Spaces
 <p align="center">
   <img src="assets/demos/demo_01_pipeline_ready.png" alt="Pipeline Ready" width="100%"/>
 </p>
 
-*The full RAG pipeline running live on HuggingFace Spaces free-tier CPU. The architecture summary at the bottom shows the technical stack — Hybrid Dense + BM25 → Custom RRF → Chain-of-Thought generator → Compliance Auditor → independent Judge — visible to any recruiter who scrolls.*
+*The full RAG pipeline running live on HuggingFace Spaces free-tier CPU. There is no button to press: the pipeline starts by itself and the green badge at the top shows when it is ready. The "How It Works" tab describes the technical stack — Hybrid Dense + BM25 → Custom RRF → Chain-of-Thought generator → Compliance Auditor → independent Judge.*
 
 ---
 
@@ -74,7 +74,7 @@ The live application allows you to:
   <img src="assets/demos/demo_02_cited_answer_sources.png" alt="Cited Answer with Sources" width="100%"/>
 </p>
 
-*Every claim in the answer is followed by its source citation (`[Source: Meta 10-K]`). The right panel shows the exact retrieved chunks with company label and page number, so any figure can be checked against the filing. This is the compliance auditor (Stage 2) working: it removes claims that are not supported by the retrieved text (it reduces unsupported claims; it is not a guarantee).*
+*Every claim in the answer is followed by its source citation (`[Source: Meta 10-K]`). The right panel shows the exact retrieved chunks with company label and page number, so any figure can be checked against the filing. This is the compliance auditor (Stage 2) working: it removes claims that are not supported by the retrieved text (it reduces unsupported claims; it is not a guarantee; its test is in [5.5](#55-compliance-auditor-test)).*
 
 ---
 
@@ -83,16 +83,16 @@ The live application allows you to:
   <img src="assets/demos/demo_03_reasoning_chain.png" alt="Query Decomposition Reasoning Chain" width="100%"/>
 </p>
 
-*For a complex multi-company question, the system decomposes it into focused sub-queries — each retrieved independently. The Reasoning Chain panel shows the merged chunks per company (in this capture: 13 unique chunks across Google 4, Meta 5, Microsoft 4). Deduplication by deterministic chunk ID, synthesis, and compliance audit all happen before the final answer is shown. In the current version, questions that refer to "all three companies" without naming them are kept whole (see 4.7), and requests with three or more sub-queries keep their best 4–5 chunks each.*
+*For a complex multi-company question, the system decomposes it into focused sub-queries — each retrieved independently. The Reasoning Chain panel shows the sub-queries, the merged chunks and the company balance. Deduplication by deterministic chunk ID, synthesis, and compliance audit all happen before the final answer is shown. In the current version, questions that refer to "all three companies" without naming them are kept whole (see 4.7), and requests with three or more sub-queries keep their best 4–5 chunks each.*
 
 ---
 
-#### Real-Time Evaluation Scores — Faithfulness 1.000 · Relevance 1.000
+#### Real-Time Evaluation Scores
 <p align="center">
   <img src="assets/demos/demo_04_evaluation_scores.png" alt="Real-Time Evaluation Scores" width="100%"/>
 </p>
 
-*After every answer, a Qwen3-family judge — a completely different model family from the generator — independently scores the response. Faithfulness 1.000 means every claim is supported by the retrieved context. Relevance 1.000 means the answer fully addresses the question. In the current version the judge scores an honest "this is not in the filings" answer as Faithfulness 1.0 but Relevance 0.3, because it is faithful but does not answer the question (see 4.5). Using a different model family as judge prevents circular self-evaluation bias.*
+*After every answer, a Qwen3-family judge — a completely different model family from the generator — independently scores the response. A faithfulness of 1.0 means every claim is supported by the retrieved context; a relevance of 1.0 means the answer fully addresses the question. In the current version the judge scores an honest "this is not in the filings" answer as Faithfulness 1.0 but Relevance 0.3, because it is faithful but does not answer the question (see 4.5). Using a different model family as judge prevents circular self-evaluation bias.*
 
 ---
 
@@ -101,7 +101,7 @@ The live application allows you to:
   <img src="assets/demos/demo_05_conversation_memory.png" alt="Conversation Memory" width="100%"/>
 </p>
 
-*Turn 1 asks about Google's revenues. Turn 2 asks "How does that compare to Meta's performance?" — without mentioning Google. The ConversationMemory module detects the implicit reference, reformulates the retrieval query with prior context, and returns a cross-company comparative answer citing chunks from both Google and Meta 10-Ks.*
+*Turn 1 asks about Google's R&D expenses. Turn 2 asks "How does that compare to Meta's?" — without repeating the topic. The ConversationMemory module detects the implicit reference, reformulates the retrieval query with prior context, and returns a cross-company comparative answer citing chunks from both Google and Meta 10-Ks.*
 
 ---
 
@@ -454,7 +454,8 @@ The retriever looks at which companies the question names (Google/Alphabet, Meta
 
 | Failure seen | Guard |
 |---|---|
-| The auditor returns an empty message (a reasoning model decided "nothing to change" and wrote no text) | The auditor prompt forbids an empty reply, and if one still comes back the generator's `<final_answer>` is used instead (a warning is logged) |
+| The auditor returns an empty message (a reasoning model decided "nothing to change" and wrote no text). A direct test showed this happened for every clean draft, so the auditor was in practice doing nothing | The auditor must now reply in a fixed format (`AUDIT: PASS/FAIL`, `REMOVED: …`, `FINAL ANSWER: …`) that a parser reads; it is told to keep figures that are only converted, rounded or computed from the context. If no usable text comes back, the generator's `<final_answer>` is used instead (a warning is logged). Result in [5.5](#55-compliance-auditor-test) |
+| The prebuilt index files arrive on the Space as tiny Git-LFS pointer text files, so SQLite reports "file is not a database", and a failed open leaves ChromaDB's cached client unusable | Start-up checks the files first (header, SQLite magic, pointer text), downloads the real files from the Space's own repository with `huggingface_hub`, clears ChromaDB's client cache, and rebuilds from the PDFs only if that fails |
 | The generator returns an empty message (`finish_reason=stop`, tokens produced but no visible text; at temperature 0 the same request tends to repeat the same empty reply) | The error message now states why (finish reason, token counts), and the generator retries once at temperature 0.3 before giving up. This retry is tested with stand-ins; it has not been observed firing on the live app |
 | Requests over Groq's free-tier token limit (HTTP 413) | Chunk cap per sub-query (see 4.7) |
 | Rate limits, timeouts, transient network errors | `tenacity` exponential-backoff retries on every LLM call (3 attempts, 2–10 s) |
@@ -489,6 +490,8 @@ Each question is run through the real pipeline (retrieval → generator → audi
 | R13 | What were the capital expenditures for each of the three companies? | decomposition on | ❌ | — |
 | R14 | Compare the revenue of all three companies. | decomposition on | ❌ | — |
 | R15 | Compare the R&D spending of Google, Meta and Microsoft. | three named, decomposition on | ✅ | — |
+
+**Re-run after the auditor fix:** 13 of 15 again, with no check getting worse (details in [5.5](#55-compliance-auditor-test)).
 
 **Before and after the fixes** (same 12 original questions): the baseline run had failures including a crash on an empty generator reply (Microsoft net income) and a three-company capex answer that invented Apple and Amazon; all 12 pass now. R13–R15 were added later as extra checks.
 
@@ -567,10 +570,29 @@ All three metrics exceeded their respective thresholds in that run.
 
 The ±0.323 std dev on faithfulness in the earlier run is explained by question type, not system instability:
 
-- **Factual quantitative questions** (e.g., "What were Google's R&D expenses?"): faithfulness = 1.0 consistently. The compliance auditor effectively removes unsupported claims when the retrieved context contains the exact figure.
+- **Factual quantitative questions** (e.g., "What were Google's R&D expenses?"): faithfulness = 1.0 consistently. (That earlier run predates the auditor fix in [5.5](#55-compliance-auditor-test); at the time the auditor often returned no text, so these scores mostly reflect the generator's own answers.)
 - **Qualitative open-ended questions** (e.g., "What regulatory risks does Meta face?"): faithfulness scores vary because the answer requires synthesizing multiple partial-context passages, and the judge model scores synthesis more conservatively than direct retrieval.
 
 This is expected behavior. The high-variance questions are harder — not broken. (With only 11 usable scores, the standard deviation itself is a rough estimate.)
+
+### 5.5 Compliance auditor test
+
+**Why it was run.** The README and the resume said the auditor "reduces unsupported claims", but that had never been measured. So it was tested directly: for six questions, the generator's real draft answer was given to the auditor twice, once as it was (a *clean draft*) and once with two invented claims added ("87%" and "14 new data centers"). Each result was classified as *unchanged*, *rewritten* or *empty*, and for the planted version as *all removed*, *some removed*, *none removed* or *empty*.
+
+**What it found (before the fix).** Clean drafts came back **empty in 5 of 5 completed questions**, and the planted claims were fully removed in only **2 of 5**. The app was therefore mostly showing the generator's own answer.
+
+**The fix** (in `src/generation_agent.py`): a fixed reply format that cannot be left blank (`AUDIT: PASS/FAIL`, `REMOVED: …`, `FINAL ANSWER: …`) with a small parser, one extra rule telling the auditor to keep figures that are only converted, rounded or computed from the context (for example 44,477 million written as $44.5 billion), and a safe fallback to the generator's answer.
+
+| | Before the fix | After the fix |
+|---|---|---|
+| Clean draft returned empty | 5 of 5 | **0 of 6** |
+| Clean draft unchanged / reformatted | 0 / 0 | 1 / 5 |
+| Both planted false claims fully removed | 2 of 5 | **6 of 6** |
+| Planted claims kept | 0 | **0 of 6** |
+
+**Regression check.** The 15-question regression set was run before and after the change: **13 of 15 both times, with no check getting worse.** The judge's faithfulness on the three-company capital-expenditure questions rose (R7 0.5 → 0.85, R8 0.4 → 0.85) and stayed the same on the others, except R14, which was already failing and moved from 1.0 to 0.5. Single runs; the judge is noisy.
+
+**Honest limits.** Six questions and two planted claims each is a small test. The planted claims are crude (a made-up percentage and a made-up count), so subtler errors, such as a real figure attached to the wrong year, are not covered. Five of the six clean drafts were reworded by the auditor, which is normal but means its edits should keep being spot-checked.
 
 ---
 
@@ -582,7 +604,7 @@ financial-intelligence-engine/
 ├── artifacts/                       # Auto-generated outputs
 │   ├── eval_reports/
 │   │   └── batch_eval_report.json   # Full per-question scores + aggregate stats
-│   ├── vector_db/                   # ChromaDB persist dir + BM25 pickle + SHA-256
+│   ├── vector_db/                   # Prebuilt index, shipped to the Space (ChromaDB + BM25 + SHA-256)
 │   │   ├── chroma.sqlite3
 │   │   ├── bm25_index.pkl
 │   │   └── bm25_index.sha256        # Integrity sidecar
@@ -622,13 +644,15 @@ financial-intelligence-engine/
 │   └── evaluation.py                # Judge prompt + rules, batch eval harness, Pydantic parsing
 │
 ├── app.py                           # Hugging Face Spaces entry point (app_file in the settings block)
-├── gradio_app.py                    # Interactive Gradio demo
+├── gradio_app.py                    # Gradio demo: auto-start, status badge, light UI
 │
 ├── .env                             # GROQ_API_KEY and JINA_API_KEY (never commit)
 ├── .gitignore
 ├── README.md
 ├── requirements.txt                 # Pinned dependencies (RAG core + Gradio)
-└── .github/workflows/main.yml       # GitHub Actions auto-sync to HuggingFace
+└── .github/workflows/
+    ├── main.yml                     # GitHub Actions auto-sync (code + prebuilt index) to HuggingFace
+    └── keepalive.yml                # Pings the Space every 30 minutes
 ```
 
 ---
@@ -705,7 +729,8 @@ pip install -r requirements.txt
 # Launch
 python gradio_app.py
 # → open http://localhost:7860
-# → click "Initialize Pipeline" (the first run builds the index from the PDFs)
+# → the pipeline starts by itself; wait for the "Ready" badge
+#   (a first run without a prebuilt index builds it from the PDFs, about 7 minutes)
 ```
 
 ### Notebook Cell Reference
@@ -773,9 +798,9 @@ All figures extracted programmatically from source PDFs using `pypdf`. Values ve
 
 **Direct link:** `https://huggingface.co/spaces/deep123shah456/financial-intelligence-engine`
 
-No API key needed. No setup. Click **Initialize Pipeline**, then ask. (Screenshots of the five main views are in the gallery at the top of this README.)
+No API key needed. No setup. Open the link, wait for the green **Ready** badge (usually a few seconds), then ask. (Screenshots of the five main views are in the gallery at the top of this README.)
 
-> *Warm start:* when the index is already on disk, the pipeline loads in seconds. On the free Hugging Face tier the index is **not** kept across restarts, so the first start after a restart rebuilds it (about 15 minutes); see Section 10.
+> *Warm start:* the free Hugging Face tier does not keep files written at run time across restarts, so the prebuilt index is stored in the Space itself and downloaded at start-up, which takes seconds. If it were ever missing, the app would rebuild it from the PDFs (about 7 minutes); see Section 10.
 
 ---
 
@@ -785,6 +810,7 @@ No API key needed. No setup. Click **Initialize Pipeline**, then ask. (Screensho
 |---|---|
 | **Multi-turn Chat** | Rolling 3-turn conversation memory, kept per visitor. Follow-up questions are automatically contextualised. |
 | **Retrieved Sources** | Every answer shows exact chunks with company label and page number. |
+| **Auto-start + status badge** | No *Initialize* button: the pipeline starts in the background and the badge shows Starting / Loading / Building / Ready (or a clear message if it fails, with a retry on reload). |
 | **Real-time Scores** | An independent Qwen3-family judge scores Faithfulness + Relevance after each answer (green ≥ 0.85, yellow ≥ 0.70, red < 0.70). |
 | **Query Decomposition** | Complex questions split into focused sub-queries, retrieved independently, then synthesised. |
 | **Reasoning Chain** | Full transparency into sub-queries, chunk counts, and company balance. |
@@ -845,8 +871,9 @@ The live demo runs on a free Hugging Face Space (Gradio SDK). What it needs:
 |---|---|
 | **Settings block** | The YAML block at the very top of this README (starting on line 1, column 0) configures the Space: `sdk: gradio`, `sdk_version: 4.44.1`, `python_version: '3.11'`, `app_file: app.py`. The Gradio version must match the version in `requirements.txt` — a mismatch makes the build fail with "Cannot install gradio==… and gradio==…". |
 | **Secrets** | Add `GROQ_API_KEY` and `JINA_API_KEY` under *Settings → Variables and secrets*. Without `JINA_API_KEY` the pipeline fails to initialise with `401 Unauthorized` from `api.jina.ai`. |
-| **Index** | The sync workflow does not upload `artifacts/`, so after every restart **Initialize Pipeline** rebuilds the index from the PDFs (about 15 minutes on free CPU). |
-| **Sync** | `.github/workflows/main.yml` pushes the repository to the Space. A green GitHub Actions run does **not** prove the Space updated — open the Space's *Files* tab and check the latest commit message. |
+| **Index** | The sync workflow uploads `artifacts/vector_db` (the prebuilt index) in one commit. Large files are stored with Git LFS/Xet, so inside the running container they appear as ~130-byte pointer files; the app detects this, downloads the real files with `huggingface_hub`, validates them, and only if that fails rebuilds the index from the PDFs (about 7 minutes on free CPU). |
+| **Keep-alive** | `.github/workflows/keepalive.yml` requests the Space every 30 minutes so it is less likely to sleep. GitHub pauses scheduled workflows after 60 days without repository activity, so an external uptime pinger is a sensible backup. |
+| **Sync** | `.github/workflows/main.yml` pushes the repository to the Space (it can also be run by hand). A green GitHub Actions run does **not** prove the Space updated — read the run's log for the success line, and check the Space's *Files* tab for the latest commit message. Each push restarts the Space. |
 | **Hosting plan** | Free CPU Spaces sleep after inactivity. Creating a new Gradio Space on free hardware may now require a Hugging Face PRO account; an existing Space keeps running. |
 
 ---
@@ -859,12 +886,12 @@ Stated plainly, so the project is not read as more than it is:
 - **Three-company questions that name no company can still miss figures.** Two wordings fail the regression set: "What were the capital expenditures for each of the three companies?" (R13) and "Compare the revenue of all three companies." (R14).
 - **Microsoft's capex line is hard to retrieve.** Asked directly with long wording ("What were Microsoft's capital expenditures in the most recent fiscal year?") the chunk ranked 29th in testing; short wording works. Microsoft's capex answer also comes without year labels (the filing's column order gives fiscal 2024, 2023, 2022).
 - **Answers vary a little from run to run**, even at temperature 0, and so do judge scores. For example the faithfulness score on the non-decomposed three-company capex answer varied between 0.4 and 0.8 across runs.
-- **The auditor reduces unsupported claims; it does not guarantee zero.** The judge is a second model, not ground truth.
+- **The auditor reduces unsupported claims; it does not guarantee zero.** Its test (5.5) is small: six questions with two crude planted claims each. Subtler errors, such as a real figure attached to the wrong year, are not covered. The judge is a second model, not ground truth.
 - **The judge's relevance rule is deliberately strict.** An honest "the filings do not say" answer is scored relevance ≤ 0.3, even though it is the correct behaviour.
 - **The earlier batch scores (0.864 / 0.955 / 0.812) are from a previous model setup** and have not been re-measured; only 11 (faithfulness) and 8 (correctness) scores were usable.
 - **The regression set is small** (15 questions, single runs, checks are string matches) and is not yet part of the repository. There are no automated unit tests, and no ablation table comparing dense-only, BM25-only and hybrid retrieval.
 - **The empty-generator-reply retry** is tested with stand-ins only.
-- **Hosting:** the free Space rebuilds its index after every restart (about 15 minutes), the Groq free tier limits tokens per minute (HTTP 413 above about 8,000), and `chromadb` is not version-pinned. `artifacts/vector_db/chroma.sqlite3` is tracked in Git and changes whenever the index is opened — run `git restore artifacts/vector_db/chroma.sqlite3` before committing, and commit specific files rather than using `git add -A`.
+- **Hosting:** the Groq free tier limits tokens per minute (HTTP 413 above about 8,000) and per day (200,000 for the generator model; a full regression run uses most of it, and the live demo most likely uses the same key), the free Space can still sleep or be restarted (the index then downloads again in seconds, or rebuilds in about 7 minutes if the download fails), and `chromadb` is not version-pinned (local 1.5.8, Space 1.5.9; an index built locally loads fine on the Space). `artifacts/vector_db/chroma.sqlite3` is tracked in Git and changes whenever the index is opened — run `git restore artifacts/vector_db/chroma.sqlite3` before committing, and commit specific files rather than using `git add -A`.
 - **Scope:** three filings, one year each. It is a demonstration of the engineering, not a financial-advice tool.
 
 ---
@@ -894,6 +921,11 @@ Problems found by testing the live system, and what was done about each:
 | 17 | Decomposer split "all three companies" into sub-queries about Apple and Amazon | Prompt states the three-company corpus; unnamed "all three" questions are kept whole; single sub-query searches the original wording | Regression R7: failing → passing |
 | 18 | Three sub-queries produced 21 chunks and Groq rejected the request (HTTP 413, over 8,000 tokens per minute) | Cap of 5 (3 sub-queries) or 4 (4 sub-queries) chunks per sub-query | Regression R15 (three named companies) passes |
 | 19 | Microsoft's filing is a year older than the others | Kept the filing, disclosed it in the footer and README | Footer visible on the live app |
+| 20 | Compliance auditor returned empty text for every clean draft and removed planted false claims in only 2 of 5 tests (so it was effectively switched off) | Fixed reply format with a parser, keep-converted-figures rule, safe fallback | Planted-claim test 6 of 6 removed, 0 empty (5.5); regression 13/15, no check worse |
+| 21 | The live Space needed a button press and a rebuild of about 15 minutes after each restart | Prebuilt index uploaded with the code; pipeline starts by itself in a background thread with a status badge | Live Space ready in about a second after a restart |
+| 22 | Index files on the Space were Git-LFS pointer text, so start-up failed with "file is not a database", then "'RustBindingsAPI' object has no attribute 'bindings'" (a failed open poisons ChromaDB's cached client) | Validate the files first, download the real ones from the Space's own repository, clear the client cache before any rebuild | Live log: pointer files downloaded, warm start |
+| 23 | The first screen showed a dark theme and an *Initialize* button | New light interface with a live status badge; same chat and tabs | Checked locally and on the live Space |
+| 24 | The free Space can go to sleep after inactivity | Scheduled keep-alive workflow (every 30 minutes) | Workflow run returns HTTP 200 (to be re-checked periodically) |
 
 ---
 
